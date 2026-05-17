@@ -2,10 +2,16 @@
 #include <avr/io.h>
 #include <util/delay.h>
 #include <avr/interrupt.h>
+#include <stdio.h> 
 
 volatile uint16_t piese_total = 0;
 volatile uint16_t piese_defecte = 0;
 volatile uint8_t alarma_activa = 0;
+
+volatile uint8_t secunda_curenta = 0;
+volatile uint8_t minut_curent = 0;
+volatile uint8_t ora_curenta = 0;
+
 
 // Initilizare protocol TWI
 void TWI_init(void) {
@@ -14,22 +20,50 @@ void TWI_init(void) {
     TWCR = (1 << TWEN); 
 }
 
-
-void TWI_start(void) {
+uint8_t TWI_start(void) {
     TWCR = (1 << TWINT) | (1 << TWSTA) | (1 << TWEN);
-    while (!(TWCR & (1 << TWINT))); // Asteapta finalizarea transmiterii
+    volatile uint32_t timeout = 40000;
+    while (!(TWCR & (1 << TWINT)) && timeout > 0) timeout--;
+    return (timeout > 0);
 }
 
 void TWI_stop(void) {
     TWCR = (1 << TWINT) | (1 << TWSTO) | (1 << TWEN);
-    while (TWCR & (1 << TWSTO)); // Asteapta finalizarea stopului
+    volatile uint32_t timeout = 40000;
+    while ((TWCR & (1 << TWSTO)) && timeout > 0) timeout--;
 }
 
-void TWI_write(uint8_t data) {
-    TWDR = data; // Incarca datele in registru
+uint8_t TWI_write(uint8_t data) {
+    TWDR = data;
     TWCR = (1 << TWINT) | (1 << TWEN);
-    while (!(TWCR & (1 << TWINT))); // Asteapta finalizarea scrierii
+    volatile uint32_t timeout = 40000;
+    while (!(TWCR & (1 << TWINT)) && timeout > 0) timeout--;
+    return (timeout > 0);
 }
+
+uint8_t TWI_read_ack(uint8_t *data) {
+    TWCR = (1 << TWINT) | (1 << TWEN) | (1 << TWEA);
+    volatile uint32_t timeout = 40000;
+    while (!(TWCR & (1 << TWINT)) && timeout > 0) timeout--;
+    if (timeout > 0) {
+        *data = TWDR;
+        return 1;
+    }
+    return 0;
+}
+
+uint8_t TWI_read_nack(uint8_t *data) {
+    TWCR = (1 << TWINT) | (1 << TWEN);
+    volatile uint32_t timeout = 40000;
+    while (!(TWCR & (1 << TWINT)) && timeout > 0) timeout--;
+    if (timeout > 0) {
+        *data = TWDR;
+        return 1;
+    }
+    return 0;
+}
+
+
 
 // Trimite date catre ecran prin backpack-ul PCF8574 (Adresa I2C standard 0x27)
 void LCD_write_nibble(uint8_t nibble, uint8_t rs) {
@@ -83,7 +117,6 @@ void LCD_print(char *str) {
     }
 }
 
-
 void LCD_print_int(uint16_t num) {
     char buffer[6];
     int i = 0;
@@ -112,6 +145,31 @@ void update_display(void) {
     LCD_print("Defecte: ");
     LCD_print_int(piese_defecte);
 }
+
+
+
+void USART_init(unsigned int baud) {
+    unsigned int ubrr = F_CPU / 16 / baud - 1;
+    UBRR0H = (unsigned char)(ubrr >> 8);
+    UBRR0L = (unsigned char)ubrr;
+    
+    UCSR0B = (1 << TXEN0);
+
+    UCSR0C = (1 << UCSZ01) | (1 << UCSZ00);
+}
+
+int USART_transmit_printf(char c, FILE *stream) {
+    if (c == '\n') {
+        USART_transmit_printf('\r', stream);
+    }
+    while (!(UCSR0A & (1 << UDRE0)));
+    UDR0 = c;
+    return 0;
+}
+
+FILE uart_output = FDEV_SETUP_STREAM(USART_transmit_printf, NULL, _FDEV_SETUP_WRITE);
+
+
 
 // Initializare pini si intrerupere externa INT4
 void init_hardware(void) {
@@ -175,11 +233,112 @@ void motor_stop(void) {
 }
 
 
+uint32_t sector_curent_log = 1000;
+
+void SPI_init(void) {
+    DDRB |= (1 << PB0) | (1 << PB1) | (1 << PB2);
+    DDRB &= ~(1 << PB3);
+    PORTB |= (1 << PB0); // CS pe HIGH
+    SPCR = (1 << SPE) | (1 << MSTR) | (1 << SPR0);
+    
+    for (uint8_t i = 0; i < 10; i++) {
+        SPDR = 0xFF;
+        while (!(SPSR & (1 << SPIF)));
+    }
+}
+
+uint8_t SPI_transfer(uint8_t data) {
+    SPDR = data;
+    while (!(SPSR & (1 << SPIF)));
+    return SPDR;
+}
+
+uint8_t SD_comanda(uint8_t cmd, uint32_t arg, uint8_t crc) {
+    PORTB &= ~(1 << PB0); 
+    SPI_transfer(0xFF);
+    SPI_transfer(cmd | 0x40);
+    SPI_transfer((uint8_t)(arg >> 24));
+    SPI_transfer((uint8_t)(arg >> 16));
+    SPI_transfer((uint8_t)(arg >> 8));
+    SPI_transfer((uint8_t)(arg));
+    SPI_transfer(crc);
+
+    uint8_t raspuns;
+    for (uint8_t i = 0; i < 10; i++) {
+        raspuns = SPI_transfer(0xFF);
+        if ((raspuns & 0x80) == 0) break;
+    }
+    return raspuns;
+}
+
+void SD_scrie_log_raw(uint8_t ora, uint8_t minut, uint8_t secunda) {
+    uint8_t buffer[512];
+    for(uint16_t i = 0; i < 512; i++) buffer[i] = 0x00; // Curata bufferul
+    
+    sprintf((char*)buffer, "Piesa defecta gasita la ora: %02d:%02d:%02d\r\n", ora, minut, secunda);
+
+    if (SD_comanda(24, sector_curent_log, 0xFF) == 0x00) {
+        SPI_transfer(0xFF);
+        SPI_transfer(0xFE); // Token start
+        
+        for (uint16_t i = 0; i < 512; i++) SPI_transfer(buffer[i]);
+        
+        SPI_transfer(0xFF);
+        SPI_transfer(0xFF);
+        
+        uint8_t confirmare = SPI_transfer(0xFF);
+        if ((confirmare & 0x1F) == 0x05) {
+            while(SPI_transfer(0xFF) == 0x00); // Asteapta finalizarea scrierii flash
+            sector_curent_log++; 
+            printf("Succes: Log scris in sectorul %lu\n", sector_curent_log - 1);
+        } else {
+            printf("Eroare la scriere SD!\n");
+        }
+    }
+    PORTB |= (1 << PB0); // Elibereaza cardul
+}
+
+
+void ceas_software_init(void) {
+    TCCR1B |= (1 << WGM12);
+    OCR1A = 15624;
+    TIMSK1 |= (1 << OCIE1A);
+    TCCR1B |= (1 << CS12) | (1 << CS10);
+}
+
+ISR(TIMER1_COMPA_vect) {
+    secunda_curenta++;
+    
+    if (secunda_curenta >= 60) {
+        secunda_curenta = 0;
+        minut_curent++;
+        
+        if (minut_curent >= 60) {
+            minut_curent = 0;
+            ora_curenta++;
+            
+            if (ora_curenta >= 24) {
+                ora_curenta = 0;
+            }
+        }
+    }
+}
+
+
 int main(void) {
+    USART_init(9600);
+    stdout = &uart_output;
+
     TWI_init();
     LCD_init();
     init_hardware();
     motor_init();
+    // SPI_init();
+
+    ora_curenta = 8;
+    minut_curent = 30;
+    secunda_curenta = 0;
+    ceas_software_init();
     
     sei();
     update_display();
@@ -189,11 +348,17 @@ int main(void) {
         
         _delay_ms(3000);
         piese_total++;
+
         update_display();
         
         if (piese_total % 3 == 0) {
             
             piese_defecte++;
+
+            printf("\n-- ALARMA DECLANSATA --\n");
+            printf("Timp inregistrat: %02d:%02d:%02d\n", ora_curenta, minut_curent, secunda_curenta);            
+            // SD_scrie_log_raw(ora_curenta, minut_curent, secunda_curenta);
+
             update_display();
             
             motor_stop(); 
@@ -212,6 +377,7 @@ int main(void) {
             PORTC |= (1 << PC7); 
             PORTC &= ~(1 << PC6); 
             update_display();
+            printf("Banda repornita.\n");
             
         }
     }
