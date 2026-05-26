@@ -242,11 +242,8 @@ void LCD_afiseaza_mesaj(const char *linia1, const char *linia2)
     LCD_pozitie(0, 0);
     LCD_print(linia1);
 
-    if (linia2 != NULL)
-    {
-        LCD_pozitie(1, 0);
-        LCD_print(linia2);
-    }
+    LCD_pozitie(1, 0);
+    LCD_print(linia2);
 }
 
 static int USART_putchar(char c, FILE *stream)
@@ -327,10 +324,6 @@ static inline void SD_deselecteaza(void)
 }
 
 
-/*
- * Trimite o comanda SD (CMD + argument + CRC) si returneaza
- * primul byte de raspuns R1. Cardul ramane selectat dupa apel.
- */
 static uint8_t SD_comanda(uint8_t cmd, uint32_t arg, uint8_t crc)
 {
     SD_selecteaza();
@@ -354,10 +347,7 @@ static uint8_t SD_comanda(uint8_t cmd, uint32_t arg, uint8_t crc)
     return raspuns;
 }
 
-/*
- * Citeste un bloc de 512 bytes din sectorul dat in buf[].
- * Returneaza 1 la succes, 0 la eroare.
- */
+
 uint8_t SD_citesteBloc(uint32_t sector, uint8_t *buf)
 {
     uint8_t raspuns = SD_comanda(17, sector, 0xFF);   // CMD17 = READ_SINGLE_BLOCK
@@ -398,10 +388,7 @@ uint8_t SD_citesteBloc(uint32_t sector, uint8_t *buf)
     return 1;
 }
 
-/*
- * Scrie un bloc de 512 bytes in sectorul dat din buf[].
- * Returneaza 1 la succes, 0 la eroare.
- */
+
 uint8_t SD_scrieBloc(uint32_t sector, const uint8_t *buf)
 {
     uint8_t raspuns = SD_comanda(24, sector, 0xFF);   // CMD24 = WRITE_BLOCK
@@ -442,10 +429,6 @@ uint8_t SD_scrieBloc(uint32_t sector, const uint8_t *buf)
         return 0;
 }
 
-/*
- * Initializarea cardului SD in modul SPI (SDSC si SDHC/SDXC).
- * Returneaza 1 daca initializarea a reusit, 0 altfel.
- */
 uint8_t SD_init(void)
 {
     SPI_init();
@@ -533,13 +516,13 @@ uint8_t SD_init(void)
 }
 
 
-/* =========================================================
+/*
  *  LOGGING PE CARD SD (format raw, fara filesystem)
  *
  *  Sector 0 = antet:  [magic 2B][numar_intrari 2B][rezervat...]
  *  Sector 1+ = date:  [ora 1B][min 1B][sec 1B][total HB][total LB]
  *                     [defecte HB][defecte LB][0xAA marker]
- * ========================================================= */
+*/
 
 void SD_log_init(void)
 {
@@ -569,7 +552,6 @@ void SD_scrie_log(uint8_t ora, uint8_t minut, uint8_t secunda)
     uint32_t sector = SECTOR_DATE + (numar_intrari_log / INTRARI_PE_SECTOR);
     uint16_t offset = (numar_intrari_log % INTRARI_PE_SECTOR) * MARIME_INTRARE;
 
-    /* Citim sectorul, modificam intrarea, scriem inapoi (read-modify-write) */
     if (!SD_citesteBloc(sector, bloc_sd))
     {
         printf("Log: citire sector %lu esec\n", sector);
@@ -737,6 +719,7 @@ int main(void)
         _delay_ms(INCALZIRE_MOTOR_MS);
 
         uint8_t dinte_lipsa = 0;
+        citiri_consecutive_gol = 0;
         for (uint16_t i = 0; i < 250 && !dinte_lipsa; i++)
         {
             uint16_t valoare_senzor = ADC_citeste(0);
